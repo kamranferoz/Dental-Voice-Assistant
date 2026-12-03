@@ -1,4 +1,5 @@
 import os
+import urllib.parse
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -6,11 +7,32 @@ load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+ON_VERCEL = os.getenv("VERCEL") == "1"
+VERCEL_ENV = os.getenv("VERCEL_ENV", "")
+
 SECRET_KEY = os.getenv("SECRET_KEY", "django-insecure-change-me-in-production")
 
-DEBUG = os.getenv("DEBUG", "True") == "True"
+# Never serve Django's debug page from production: it leaks settings, request
+# data (including submitted passwords) and tracebacks to anyone on the internet.
+DEBUG = os.getenv("DEBUG", "False" if ON_VERCEL else "True") == "True"
+if VERCEL_ENV == "production":
+    DEBUG = False
 
-ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,0.0.0.0").split(",")
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,0.0.0.0").split(",")
+    if h.strip()
+]
+
+# Hostnames Vercel assigns to this deployment (preview URL, branch URL, production domain).
+_vercel_hosts = [
+    os.getenv(name, "").strip()
+    for name in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL")
+]
+_vercel_hosts = [h for h in _vercel_hosts if h]
+for _host in _vercel_hosts:
+    if _host not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(_host)
 
 # Trust HTTPS tunnel domains (ngrok) for CSRF-protected POSTs like the admin login.
 CSRF_TRUSTED_ORIGINS = [
@@ -18,9 +40,27 @@ CSRF_TRUSTED_ORIGINS = [
     "https://*.ngrok-free.app",
     "https://*.ngrok.io",
 ]
+CSRF_TRUSTED_ORIGINS += [f"https://{h}" for h in _vercel_hosts]
+# Every explicit (non-wildcard) allowed host is also a trusted HTTPS origin,
+# so custom domains like va.example.com work without duplicating config.
+for _host in ALLOWED_HOSTS:
+    if _host == "*" or _host in ("localhost", "127.0.0.1", "0.0.0.0"):
+        continue
+    _origin = f"https://*{_host}" if _host.startswith(".") else f"https://{_host}"
+    if _origin not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(_origin)
 _extra_csrf = os.getenv("CSRF_TRUSTED_ORIGINS", "")
 if _extra_csrf:
-    CSRF_TRUSTED_ORIGINS += _extra_csrf.split(",")
+    CSRF_TRUSTED_ORIGINS += [o.strip() for o in _extra_csrf.split(",") if o.strip()]
+
+if ON_VERCEL:
+    # Vercel terminates TLS at the edge and forwards the original scheme.
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+    X_FRAME_OPTIONS = "SAMEORIGIN"
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -62,7 +102,29 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "receptionist_project.wsgi.application"
 
-if os.getenv("USE_SQLITE") == "True":
+def _database_from_url(url: str) -> dict:
+    parsed = urllib.parse.urlparse(url)
+    options = dict(urllib.parse.parse_qsl(parsed.query))
+    return {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": urllib.parse.unquote(parsed.path.lstrip("/")),
+        "USER": urllib.parse.unquote(parsed.username or ""),
+        "PASSWORD": urllib.parse.unquote(parsed.password or ""),
+        "HOST": parsed.hostname or "",
+        "PORT": str(parsed.port or 5432),
+        "OPTIONS": options,
+        # Serverless functions are short-lived; let the Neon pooler hold connections.
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": True,
+    }
+
+
+# Priority: DATABASE_URL (Neon/hosted Postgres, used on Vercel) → USE_SQLITE
+# (local dev) → discrete DB_* vars (Docker Compose). Vercel's filesystem is
+# read-only, so SQLite is never used there even if USE_SQLITE is set.
+if os.getenv("DATABASE_URL"):
+    DATABASES = {"default": _database_from_url(os.environ["DATABASE_URL"])}
+elif os.getenv("USE_SQLITE") == "True" and not ON_VERCEL:
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
